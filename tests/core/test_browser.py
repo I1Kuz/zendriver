@@ -6,6 +6,7 @@ import pathlib
 import pickle
 import subprocess
 import threading
+import time
 import weakref
 from collections.abc import Iterator
 
@@ -18,7 +19,7 @@ import zendriver as zd
 from tests.conftest import CreateBrowser
 from tests.sample_data import sample_file
 from zendriver import cdp
-from zendriver.core.connection import ProtocolException
+from zendriver.core.connection import Connection, ProtocolException
 
 # these tests exercise the browser lifecycle (e.g. stopping it)
 pytestmark = pytest.mark.fresh_browser
@@ -450,9 +451,27 @@ def navigation_edge_case_url() -> Iterator[str]:
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            body = (
-                b"<html><head><title>Page</title></head><body><h1>OK</h1></body></html>"
-            )
+            if self.path == "/redirect":
+                time.sleep(0.1)
+                self.send_response(302)
+                self.send_header("Location", "/redirected")
+                self.end_headers()
+                return
+            if self.path == "/slow":
+                time.sleep(0.25)
+            if self.path == "/pushstate":
+                body = (
+                    b"<html><head><title>PS</title>"
+                    b"<script>history.pushState({}, '', '/pushed');</script>"
+                    b"</head><body><h1>PS</h1></body></html>"
+                )
+            elif self.path == "/redirected":
+                body = (
+                    b"<html><head><title>Redirected</title></head>"
+                    b"<body><h1>Redirected</h1></body></html>"
+                )
+            else:
+                body = b"<html><head><title>Page</title></head><body><h1>OK</h1></body></html>"
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.send_header("Content-Length", str(len(body)))
@@ -488,6 +507,208 @@ async def test_tab_close_with_autodiscover_targets_disabled(
         await asyncio.wait_for(new_tab.close(), timeout=5)
         assert len(browser.tabs) == open_tabs - 1
         assert new_tab not in browser.tabs
+
+
+async def test_browser_get_with_autodiscover_targets_disabled(
+    create_browser: type[CreateBrowser], headless: bool, navigation_edge_case_url: str
+) -> None:
+    browser_context = create_browser(headless=headless)
+    browser_context.config.autodiscover_targets = False
+    async with browser_context as browser:
+        tab = await asyncio.wait_for(
+            browser.get(sample_file("groceries.html")), timeout=5
+        )
+        assert "Apples" in await tab.get_content()
+
+        frag_tab = await asyncio.wait_for(
+            browser.get(f"{sample_file('groceries.html')}#section"), timeout=5
+        )
+        assert frag_tab is tab
+
+        new_tab = await asyncio.wait_for(
+            browser.get(sample_file("groceries.html"), new_tab=True), timeout=5
+        )
+        assert new_tab is not tab
+        assert "Apples" in await new_tab.get_content()
+
+        slow_tab = await asyncio.wait_for(
+            browser.get(f"{navigation_edge_case_url}/slow", new_tab=True), timeout=5
+        )
+        assert await slow_tab.evaluate("document.querySelector('h1').innerText") == "OK"
+
+        blank_tab = await asyncio.wait_for(
+            browser.get("about:blank", new_tab=True), timeout=5
+        )
+        assert blank_tab is not slow_tab
+
+        for extra in (blank_tab, slow_tab, new_tab):
+            await asyncio.wait_for(extra.close(), timeout=5)
+            assert extra not in browser.tabs
+
+
+@pytest.mark.parametrize("autodiscover", [True, False])
+async def test_browser_get_new_tab_preserves_history_with_push_state(
+    create_browser: type[CreateBrowser],
+    headless: bool,
+    navigation_edge_case_url: str,
+    autodiscover: bool,
+) -> None:
+    browser_context = create_browser(headless=headless)
+    browser_context.config.autodiscover_targets = autodiscover
+    async with browser_context as browser:
+        tab = await asyncio.wait_for(
+            browser.get(f"{navigation_edge_case_url}/pushstate", new_tab=True),
+            timeout=5,
+        )
+        await tab.wait_for_ready_state("complete", timeout=5)
+        assert await tab.evaluate("location.pathname") == "/pushed"
+        current, entries = await tab.send(cdp.page.get_navigation_history())
+        assert [entry.url for entry in entries] == [
+            f"{navigation_edge_case_url}/pushstate",
+            f"{navigation_edge_case_url}/pushed",
+        ]
+        assert current == 1
+
+
+@pytest.mark.parametrize("autodiscover", [True, False])
+async def test_browser_get_redirect_and_new_window(
+    create_browser: type[CreateBrowser],
+    headless: bool,
+    navigation_edge_case_url: str,
+    autodiscover: bool,
+) -> None:
+    browser_context = create_browser(headless=headless)
+    browser_context.config.autodiscover_targets = autodiscover
+    async with browser_context as browser:
+        tab = await asyncio.wait_for(
+            browser.get(f"{navigation_edge_case_url}/redirect"),
+            timeout=5,
+        )
+        assert await tab.evaluate("location.pathname") == "/redirected"
+        assert (
+            await tab.evaluate("document.querySelector('h1').innerText") == "Redirected"
+        )
+
+        new_tab = await asyncio.wait_for(
+            browser.get(f"{navigation_edge_case_url}/redirect", new_tab=True),
+            timeout=5,
+        )
+        assert new_tab is not tab
+        assert await new_tab.evaluate("location.pathname") == "/redirected"
+        assert (
+            await new_tab.evaluate("document.querySelector('h1').innerText")
+            == "Redirected"
+        )
+
+        new_window_tab = await asyncio.wait_for(
+            browser.get(f"{navigation_edge_case_url}/redirect", new_window=True),
+            timeout=5,
+        )
+        assert new_window_tab is not tab
+        assert new_window_tab is not new_tab
+        assert await new_window_tab.evaluate("location.pathname") == "/redirected"
+        assert (
+            await new_window_tab.evaluate("document.querySelector('h1').innerText")
+            == "Redirected"
+        )
+        tab_window_id, _ = await tab.get_window()
+        new_window_id, _ = await new_window_tab.get_window()
+        assert new_window_id != tab_window_id
+
+
+@pytest.mark.parametrize("autodiscover", [True, False])
+async def test_browser_get_new_tab_raises_when_target_closes_during_open(
+    create_browser: type[CreateBrowser],
+    headless: bool,
+    navigation_edge_case_url: str,
+    autodiscover: bool,
+) -> None:
+    browser_context = create_browser(headless=headless)
+    browser_context.config.autodiscover_targets = autodiscover
+    async with browser_context as browser:
+        initial_tabs = len(browser.tabs)
+        with pytest.raises(RuntimeError, match="closed before navigation completed"):
+            await asyncio.wait_for(
+                browser.get(f"{navigation_edge_case_url}/download", new_tab=True),
+                timeout=5,
+            )
+        assert len(browser.tabs) == initial_tabs
+
+
+async def test_target_exists_reraises_non_missing_protocol_error(
+    mocker: MockerFixture,
+) -> None:
+    browser = zd.Browser(zd.Config())
+    conn = Connection("ws://127.0.0.1:0/devtools/browser/test", _owner=browser)
+    browser.connection = conn
+    target_id = cdp.target.TargetID("target-1")
+
+    mocker.patch.object(
+        conn,
+        "send",
+        side_effect=ProtocolException(
+            {"code": -32602, "message": "No target with given id found"}
+        ),
+    )
+    assert await browser._target_exists(target_id) is False
+
+    for error in (
+        ProtocolException({"code": -32000, "message": "Internal error"}),
+        ProtocolException({"code": -32602, "message": "Invalid parameters"}),
+    ):
+        mocker.patch.object(conn, "send", side_effect=error)
+        with pytest.raises(ProtocolException) as exc_info:
+            await browser._target_exists(target_id)
+        assert exc_info.value is error
+
+
+async def test_browser_get_new_tab_preserves_non_close_errors(
+    mocker: MockerFixture,
+) -> None:
+    target_id = cdp.target.TargetID("target-1")
+    target_info = cdp.target.TargetInfo(
+        target_id=target_id,
+        type_="page",
+        title="",
+        url="https://example.com",
+        attached=True,
+        can_access_opener=False,
+    )
+
+    browser = zd.Browser(zd.Config(autodiscover_targets=False))
+    conn = Connection("ws://127.0.0.1:0/devtools/browser/test", _owner=browser)
+    browser.connection = conn
+    existing_tab = zd.Tab(
+        "ws://127.0.0.1:0/devtools/page/target-1", target=target_info, browser=browser
+    )
+    browser.targets.append(existing_tab)
+
+    # _get_tab RuntimeError should not be turned into target-closed if target still exists
+    mocker.patch.object(conn, "send", side_effect=[target_id, target_info])
+    mocker.patch.object(
+        browser, "_get_tab", side_effect=RuntimeError("target lookup failed")
+    )
+    with pytest.raises(RuntimeError, match="target lookup failed"):
+        await browser.get("https://example.com", new_tab=True)
+    assert existing_tab in browser.targets
+
+    # Original Page.* ProtocolException is preserved when target still exists
+    mocker.patch.object(browser, "_get_tab", return_value=existing_tab)
+    page_error = ProtocolException({"code": -32000, "message": "Page error"})
+    mocker.patch.object(existing_tab, "send", side_effect=page_error)
+    mocker.patch.object(conn, "send", side_effect=[target_id, target_info])
+    with pytest.raises(ProtocolException) as exc_info:
+        await browser.get("https://example.com", new_tab=True)
+    assert exc_info.value is page_error
+    assert existing_tab in browser.targets
+
+    # Unrelated ProtocolException in _target_exists must not drop target or mask error
+    cdp_error = ProtocolException({"code": -32000, "message": "Internal error"})
+    mocker.patch.object(conn, "send", side_effect=[target_id, cdp_error])
+    with pytest.raises(ProtocolException) as exc_info:
+        await browser.get("https://example.com", new_tab=True)
+    assert exc_info.value is cdp_error
+    assert existing_tab in browser.targets
 
 
 async def test_browser_get_does_not_hang_on_aborted_or_download_navigations(
