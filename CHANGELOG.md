@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix the CDP generator producing a module that fails to import when the protocol has a property named after a Python keyword, such as the `or` and `not` properties of `ServiceWorker.ServiceWorkerRouterCondition` @I1Kuz
+
 ### Added
 
 ### Changed
