@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix browser processes hanging when their `stdout` or `stderr` output fills the OS pipe buffer: `stdin` and `stdout` now use `DEVNULL`, and `stderr` is drained in the background while still capturing startup errors and logging later output at `DEBUG` level @I1Kuz
+
 ### Added
 
 ### Changed
