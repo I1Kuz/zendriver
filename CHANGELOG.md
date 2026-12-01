@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix `Browser.get()` hanging for 10 seconds until `TimeoutError` when navigating an open tab to a download, HTTP 204, same-document or aborted URL where Chrome does not emit `Target.targetInfoChanged` @I1Kuz
+- Fix `Tab.close()` hanging for 10 seconds until `TimeoutError` when `autodiscover_targets=False`, where Chrome does not emit `Target.targetDestroyed`, and leaving the closed tab in `Browser.tabs` @I1Kuz
+
 ### Added
 
 ### Changed
