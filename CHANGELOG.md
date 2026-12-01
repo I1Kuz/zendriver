@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fix `cdp.target.TargetFilter` raising `TypeError: Object of type FilterEntry is not JSON serializable` when passed to `Target` commands @I1Kuz
+
 ### Added
 
 ### Changed
